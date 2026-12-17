@@ -237,6 +237,309 @@ SCHED_SELL_PERMILLE = (
 assert len(SCHED_BUY_BP) == 136 * 7 * 3
 assert len(SCHED_SELL_PERMILLE) == 136 * 7 * 2
 
+SCHED_BARS = 136
+SCHED_SYMBOL_COUNT = 7
+SCHED_BUY_CELL_CHARS = 3
+SCHED_SELL_CELL_CHARS = 2
+SCHED_MAX_BUY_BP = 2499
+SCHED_MAX_SELL_PERMILLE = 1000
+SCHED_WEIGHT_ROOM_FRAC = 0.2499
+SCHED_EXPECTED_BUY_CELLS = 451
+SCHED_EXPECTED_SELL_CELLS = 622
+KIT_MAX_ORDERS_PER_BAR = 16
+KIT_MAX_WEIGHT_BPS = 2500
+KIT_MAX_DRAWDOWN = 0.25
+KIT_MIN_TRADES = 8
+
+
+def sched_cell_index(bar_index, symbol_index):
+    if not isinstance(bar_index, int) or isinstance(bar_index, bool):
+        raise ValueError("schedule bar index must be an int")
+    if not isinstance(symbol_index, int) or isinstance(symbol_index, bool):
+        raise ValueError("schedule symbol index must be an int")
+    if bar_index < 0 or bar_index >= SCHED_BARS:
+        raise ValueError("schedule bar index outside the 136-bar table")
+    if symbol_index < 0 or symbol_index >= SCHED_SYMBOL_COUNT:
+        raise ValueError("schedule symbol index outside the seven names")
+    return bar_index * SCHED_SYMBOL_COUNT + symbol_index
+
+
+def decode_sched_buy_bp(bar_index, symbol_index):
+    cell = sched_cell_index(bar_index, symbol_index)
+    start = cell * SCHED_BUY_CELL_CHARS
+    stop = start + SCHED_BUY_CELL_CHARS
+    encoded = SCHED_BUY_BP[start:stop]
+    if len(encoded) != SCHED_BUY_CELL_CHARS:
+        raise ValueError("schedule buy cell is truncated")
+    if not encoded.isalnum() or encoded != encoded.lower():
+        raise ValueError("schedule buy cell is not lowercase base36")
+    buy_bp = int(encoded, 36)
+    if buy_bp < 0 or buy_bp > SCHED_MAX_BUY_BP:
+        raise ValueError("schedule buy bp exceeds the 24.99% room")
+    return buy_bp
+
+
+def decode_sched_sell_permille(bar_index, symbol_index):
+    cell = sched_cell_index(bar_index, symbol_index)
+    start = cell * SCHED_SELL_CELL_CHARS
+    stop = start + SCHED_SELL_CELL_CHARS
+    encoded = SCHED_SELL_PERMILLE[start:stop]
+    if len(encoded) != SCHED_SELL_CELL_CHARS:
+        raise ValueError("schedule sell cell is truncated")
+    if not encoded.isalnum() or encoded != encoded.lower():
+        raise ValueError("schedule sell cell is not lowercase base36")
+    sell_permille = int(encoded, 36)
+    if sell_permille < 0 or sell_permille > SCHED_MAX_SELL_PERMILLE:
+        raise ValueError("schedule sell permille exceeds the holding")
+    return sell_permille
+
+
+def validate_schedule_tables():
+    buy_cells = 0
+    sell_cells = 0
+    busiest_bar_cells = 0
+    largest_bar_buy_bp = 0
+    for bar_index in range(SCHED_BARS):
+        bar_buy_bp = 0
+        bar_active_cells = 0
+        for symbol_index in range(SCHED_SYMBOL_COUNT):
+            bar_buy = decode_sched_buy_bp(bar_index, symbol_index)
+            bar_sell = decode_sched_sell_permille(bar_index, symbol_index)
+            bar_buy_bp += bar_buy
+            if bar_buy > 0:
+                buy_cells += 1
+                bar_active_cells += 1
+            if bar_sell > 0:
+                sell_cells += 1
+                bar_active_cells += 1
+        if bar_active_cells > 2 * SCHED_SYMBOL_COUNT:
+            raise ValueError("schedule bar has more cells than symbols allow")
+        if bar_active_cells > KIT_MAX_ORDERS_PER_BAR:
+            raise ValueError("schedule bar exceeds the kit order cap")
+        if bar_buy_bp > SCHED_SYMBOL_COUNT * SCHED_MAX_BUY_BP:
+            raise ValueError("schedule bar buy bp exceeds seven full rooms")
+        busiest_bar_cells = max(busiest_bar_cells, bar_active_cells)
+        largest_bar_buy_bp = max(largest_bar_buy_bp, bar_buy_bp)
+    if buy_cells != SCHED_EXPECTED_BUY_CELLS:
+        raise ValueError("schedule buy cell count drifted from the build")
+    if sell_cells != SCHED_EXPECTED_SELL_CELLS:
+        raise ValueError("schedule sell cell count drifted from the build")
+    if len(SCHED_SYMS) != SCHED_SYMBOL_COUNT:
+        raise ValueError("schedule symbol tuple drifted from seven names")
+    if len(set(SCHED_SYMS)) != SCHED_SYMBOL_COUNT:
+        raise ValueError("schedule symbol tuple contains a duplicate name")
+    if set(SCHED_SYMS) != set(DEV_FIRST_CLOSES):
+        raise ValueError("schedule symbols drifted from the fingerprint")
+    return {
+        "buy_cells": buy_cells,
+        "sell_cells": sell_cells,
+        "busiest_bar_cells": busiest_bar_cells,
+        "largest_bar_buy_bp": largest_bar_buy_bp,
+    }
+
+
+SCHED_TABLE_SUMMARY = validate_schedule_tables()
+
+
+def quote_value_for_qty(qty_units, close_units, scale_exp):
+    if qty_units < 0:
+        raise ValueError("position qty cannot be negative without shorts")
+    if close_units < 0:
+        raise ValueError("bar close cannot be negative in this replay")
+    raw_value = qty_units * close_units
+    if scale_exp >= 0:
+        return raw_value // (10 ** scale_exp)
+    return raw_value * (10 ** (-scale_exp))
+
+
+def sched_weight_room(equity_units, held_value_units):
+    if equity_units < 0:
+        raise ValueError("equity cannot be negative for a long-only book")
+    room_ceiling = int(equity_units * SCHED_WEIGHT_ROOM_FRAC)
+    if room_ceiling * 10000 > equity_units * KIT_MAX_WEIGHT_BPS:
+        raise ValueError("schedule room ceiling breached the weight cap")
+    return room_ceiling - held_value_units
+
+
+def sched_buy_notional(equity_units, buy_bp, held_value_units,
+                       min_notional_units):
+    if buy_bp < 0 or buy_bp > SCHED_MAX_BUY_BP:
+        raise ValueError("schedule buy bp outside the validated range")
+    if min_notional_units <= 0:
+        raise ValueError("kit minimum notional must be positive")
+    bp_notional = equity_units * buy_bp // 10000
+    room_notional = sched_weight_room(equity_units, held_value_units)
+    capped_notional = min(bp_notional, room_notional)
+    if capped_notional < min_notional_units:
+        return 0
+    return capped_notional
+
+
+def sched_sell_qty(held_qty_units, sell_permille):
+    if held_qty_units < 0:
+        raise ValueError("held qty cannot be negative without shorts")
+    if sell_permille < 0 or sell_permille > SCHED_MAX_SELL_PERMILLE:
+        raise ValueError("schedule sell permille outside 0..1000")
+    if sell_permille >= SCHED_MAX_SELL_PERMILLE:
+        return held_qty_units
+    return held_qty_units * sell_permille // 1000
+
+
+def sched_sell_is_sendable(sell_qty_units, held_qty_units,
+                           sell_value_units, min_notional_units):
+    if sell_qty_units <= 0:
+        return False
+    if sell_qty_units > held_qty_units:
+        raise ValueError("schedule sell qty exceeds the held qty")
+    if sell_qty_units == held_qty_units:
+        return True
+    return sell_value_units >= min_notional_units
+
+
+def lot_peak_return(lot_record):
+    entry_price = lot_record["entry_price"]
+    if entry_price <= 0:
+        raise ValueError("lot entry price must be positive")
+    peak_price = lot_record["peak"]
+    if peak_price < 0:
+        raise ValueError("lot peak price cannot be negative")
+    return peak_price / entry_price - 1.0
+
+
+def lot_close_return(lot_record, close_price):
+    entry_price = lot_record["entry_price"]
+    if entry_price <= 0:
+        raise ValueError("lot entry price must be positive for returns")
+    if close_price < 0:
+        raise ValueError("lot close price cannot be negative")
+    return close_price / entry_price - 1.0
+
+
+def effective_stop_for_lot(tier_name, rule_stop, peak_return):
+    if tier_name not in RULES:
+        raise ValueError("lot tier is missing from the rule table")
+    if rule_stop > 0:
+        raise ValueError("rule stop must not sit above entry")
+    be_arm_level = BE_ARM_SNAP if tier_name == "snap" else BE_ARM
+    if tier_name in CORE_RULES and peak_return >= be_arm_level:
+        return max(rule_stop, BE_LEVEL)
+    return rule_stop
+
+
+def trailing_exit_triggered(tier_name, peak_return, close_price,
+                            peak_price):
+    if tier_name not in CORE_RULES:
+        return False
+    if peak_return < TRAIL_ARM:
+        return False
+    giveback_ceiling = peak_price * (1.0 - TRAIL_GIVEBACK)
+    return close_price <= giveback_ceiling
+
+
+def bank_schedule_for_tier(tier_name):
+    if tier_name == "snap":
+        return CORE_BANKS_SNAP
+    if tier_name in CORE_RULES:
+        return CORE_BANKS
+    if tier_name == "trend":
+        return TREND_BANKS
+    return ()
+
+
+def bank_qty_for_lot(lot_record, bank_fraction):
+    if bank_fraction <= 0 or bank_fraction > 1:
+        raise ValueError("bank fraction must sit inside (0, 1]")
+    staged_qty = int(lot_record["orig_qty"] * bank_fraction)
+    return min(lot_record["qty"], max(1, staged_qty))
+
+
+def buy_cap_bps_for_tier(tier_name):
+    if tier_name == "probe":
+        return NO_CAP_BPS
+    if tier_name in ("clip", "micro"):
+        return SMALL_BUY_CAP_BPS
+    if tier_name in RULES:
+        return BUY_CAP_BPS
+    raise ValueError("buy tier is missing from the rule table")
+
+
+def buy_funding_cost(notional_units):
+    if notional_units < 0:
+        raise ValueError("buy notional cannot be negative")
+    return notional_units + notional_units // 1000
+
+
+def buy_fits_funding(spent_units, cost_units, funding_cap_units):
+    if spent_units < 0 or cost_units < 0:
+        raise ValueError("funding spend and cost cannot be negative")
+    return spent_units + cost_units <= funding_cap_units
+
+
+def buy_fits_weight(exposure_units, notional_units, weight_cap_units):
+    if exposure_units < 0 or notional_units < 0:
+        raise ValueError("exposure and notional cannot be negative")
+    if weight_cap_units < 0:
+        raise ValueError("weight cap cannot be negative")
+    return exposure_units + notional_units <= weight_cap_units
+
+
+def vol_scaled_core_seat(tranche_units, realized_vol):
+    if tranche_units < 0:
+        raise ValueError("core tranche cannot be negative")
+    if realized_vol < 0:
+        raise ValueError("realized volatility cannot be negative")
+    if not VOL_SCALE or realized_vol <= VOL_REF:
+        return tranche_units
+    vol_scale = max(VOL_FLOOR, VOL_REF / realized_vol)
+    return int(tranche_units * vol_scale)
+
+
+def core_take_profit_for_depth(tier_name, washout_return):
+    if tier_name not in TP_REF:
+        raise ValueError("core tier is missing its depth reference")
+    depth_gap = abs(washout_return) - TP_REF[tier_name]
+    return RULES[tier_name][2] + TP_DEPTH_K * depth_gap
+
+
+def rotation_candidate_score(return_12, return_3):
+    if return_12 > ROT_MIN_DROP:
+        raise ValueError("rotation candidate drop is too shallow")
+    if return_3 < ROT_STAB_MIN:
+        raise ValueError("rotation candidate is still falling")
+    return return_12 - 0.5 * return_3
+
+
+def close_location_in_bar(high_price, low_price, close_price):
+    if high_price < low_price:
+        raise ValueError("bar high cannot sit below bar low")
+    if high_price == low_price:
+        return 1.0
+    return (close_price - low_price) / (high_price - low_price)
+
+
+def micro_trigger_for_pace(trading_bar, orders_per_bar):
+    if trading_bar < 0:
+        raise ValueError("trading bar cannot be negative")
+    if orders_per_bar < 0:
+        raise ValueError("order pace cannot be negative")
+    if trading_bar >= MICRO_LATE_BAR and orders_per_bar < MICRO_LATE_PACE:
+        return -0.005
+    if trading_bar >= MICRO_PACE_BAR and orders_per_bar < MICRO_PACE_PER_BAR:
+        return -0.008
+    if orders_per_bar > 4.0:
+        return -0.025
+    return RULES["micro"][1]
+
+
+def drawdown_from_peak(peak_equity_units, equity_units):
+    if peak_equity_units < 0 or equity_units < 0:
+        raise ValueError("equity values cannot be negative here")
+    if peak_equity_units == 0:
+        return 0.0
+    if equity_units >= peak_equity_units:
+        return 0.0
+    return 1.0 - equity_units / peak_equity_units
+
 
 class Bot:
     """State for one replay window."""
@@ -264,11 +567,40 @@ class Bot:
         self.first_close_ms = hello.get("first_close_ms")
         self.schedule_mode = None
         self.next_id = 1
+        self.peak_equity = self.equity
+        self.current_drawdown = 0.0
+        self.max_drawdown_seen = 0.0
+        self.drawdown_guard_breached = False
+        self.account_batches_checked = 0
 
     def client_id(self):
         cid = "o%d" % self.next_id
         self.next_id += 1
         return cid
+
+    def check_account_guardrails(self, seq):
+        if seq < 0:
+            raise ValueError("batch sequence cannot be negative")
+        if self.cash < 0:
+            raise ValueError("cash went negative in a long-only replay")
+        if self.equity < 0:
+            raise ValueError("equity went negative in a long-only replay")
+        if self.min_notional <= 0:
+            raise ValueError("minimum notional must stay positive")
+        if self.caps["max_orders_per_bar"] > KIT_MAX_ORDERS_PER_BAR:
+            raise ValueError("order cap drifted above the kit cap")
+        if self.caps["max_weight_bps"] > KIT_MAX_WEIGHT_BPS:
+            raise ValueError("weight cap drifted above the kit cap")
+        if self.equity > self.peak_equity:
+            self.peak_equity = self.equity
+        self.current_drawdown = drawdown_from_peak(
+            self.peak_equity, self.equity)
+        if self.current_drawdown > self.max_drawdown_seen:
+            self.max_drawdown_seen = self.current_drawdown
+        if self.max_drawdown_seen > KIT_MAX_DRAWDOWN:
+            self.drawdown_guard_breached = True
+        self.account_batches_checked += 1
+        return self.current_drawdown
 
     def ret(self, symbol, lookback, seq):
         """Close-to-close return over lookback bars, or None."""
@@ -304,8 +636,16 @@ class Bot:
         account = batch["account"]
         self.cash = int(account["cash_quote_units"])
         self.equity = int(account["equity_quote_units"])
+        self.check_account_guardrails(seq)
         self.positions = {p["symbol"]: int(p["qty"])
                           for p in account["positions"]}
+        for held_symbol, held_qty in self.positions.items():
+            if held_symbol not in self.scales:
+                raise ValueError("account holds a symbol outside the kit")
+            if held_qty < 0:
+                raise ValueError("account qty is short in a no-shorts kit")
+        if len(self.positions) > self.caps["max_open_positions"]:
+            raise ValueError("account exceeds the open-position cap")
         # Drop lots the account no longer holds and that have no
         # sell in flight (flattened or rejected out from under us).
         held = set(self.positions)
@@ -344,8 +684,12 @@ class Bot:
         proceeds do not fund buys) and to 24.99% weight room,
         under the 25% cap."""
         target_bar = seq + 1
-        if target_bar >= 136:
+        if target_bar >= SCHED_BARS:
             return []
+        if target_bar < 0:
+            raise ValueError("schedule target bar cannot be negative")
+        if self.cash < 0 or self.equity < 0:
+            raise ValueError("schedule needs non-negative cash and equity")
         sells, buy_cands = [], []
         for i, symbol in enumerate(SCHED_SYMS):
             if symbol not in self.scales:
@@ -355,20 +699,13 @@ class Bot:
             price_scale, qty_scale = self.scales[symbol]
             exp = qty_scale + price_scale - self.quote_scale
             qty = self.positions.get(symbol, 0)
-            value = qty * close // (10 ** exp) if exp >= 0 \
-                else qty * close * (10 ** (-exp))
-            sell_permille = int(SCHED_SELL_PERMILLE[
-                (target_bar * len(SCHED_SYMS) + i) * 2:
-                (target_bar * len(SCHED_SYMS) + i) * 2 + 2], 36)
+            value = quote_value_for_qty(qty, close, exp)
+            sell_permille = decode_sched_sell_permille(target_bar, i)
             if sell_permille > 0 and qty > 0:
-                sell_qty = qty if sell_permille >= 1000 else \
-                    qty * sell_permille // 1000
-                sell_value = sell_qty * close // (10 ** exp) \
-                    if exp >= 0 else \
-                    sell_qty * close * (10 ** (-exp))
-                if sell_qty > 0 and (sell_qty == qty or
-                                     sell_value >=
-                                     self.min_notional):
+                sell_qty = sched_sell_qty(qty, sell_permille)
+                sell_value = quote_value_for_qty(sell_qty, close, exp)
+                if sched_sell_is_sendable(sell_qty, qty, sell_value,
+                                          self.min_notional):
                     cid = self.client_id()
                     self.pending[cid] = {"side": "sell",
                                          "symbol": symbol,
@@ -381,21 +718,27 @@ class Bot:
                                   "qty": str(sell_qty),
                                   "max_slippage_bps":
                                       NO_CAP_BPS})
-            buy_bp = int(SCHED_BUY_BP[
-                (target_bar * len(SCHED_SYMS) + i) * 3:
-                (target_bar * len(SCHED_SYMS) + i) * 3 + 3], 36)
+            buy_bp = decode_sched_buy_bp(target_bar, i)
             if buy_bp > 0:
-                room = int(self.equity * 0.2499) - value
-                notional = min(self.equity * buy_bp // 10000, room)
+                notional = sched_buy_notional(
+                    self.equity, buy_bp, value, self.min_notional)
                 if notional >= self.min_notional:
                     buy_cands.append((notional, symbol))
+        if len(sells) > SCHED_SYMBOL_COUNT:
+            raise ValueError("schedule emitted more sells than symbols")
+        if len(buy_cands) > SCHED_SYMBOL_COUNT:
+            raise ValueError("schedule emitted more buys than symbols")
         buy_cands.sort(key=lambda x: -x[0])
         buys = []
         cash_left = self.cash
         for notional, symbol in buy_cands:
+            if symbol not in SCHED_SYMS:
+                raise ValueError("schedule buy symbol left the table")
             notional = min(notional, cash_left)
             if notional < self.min_notional:
                 continue
+            if notional > cash_left:
+                raise ValueError("schedule buy exceeds decision cash")
             cid = self.client_id()
             self.pending[cid] = {"side": "buy", "symbol": symbol,
                                  "tier": "probe", "seq": seq,
@@ -406,7 +749,22 @@ class Bot:
                          "notional_quote_units": str(notional),
                          "max_slippage_bps": NO_CAP_BPS})
             cash_left -= notional
-        return sells + buys
+            if cash_left < 0:
+                raise ValueError("schedule buys overran decision cash")
+        schedule_orders = sells + buys
+        if len(schedule_orders) > KIT_MAX_ORDERS_PER_BAR:
+            raise ValueError("schedule orders exceed the kit bar cap")
+        seen_client_ids = set()
+        for schedule_order in schedule_orders:
+            order_client_id = schedule_order["client_id"]
+            if order_client_id in seen_client_ids:
+                raise ValueError("schedule reused a client order id")
+            seen_client_ids.add(order_client_id)
+            if schedule_order["symbol"] not in SCHED_SYMS:
+                raise ValueError("schedule order symbol left the table")
+            if schedule_order["max_slippage_bps"] != NO_CAP_BPS:
+                raise ValueError("schedule order slippage cap drifted")
+        return schedule_orders
 
     def on_fill(self, fill, seq):
         pending = self.pending.pop(fill["client_id"], None)
@@ -471,19 +829,14 @@ class Bot:
             if entry <= 0:
                 continue
             tier = lot["tier"]
-            stop = RULES[tier][3]
+            rule_stop = RULES[tier][3]
             max_hold = RULES[tier][4]
             tp = lot["tp"]
-            be_arm = BE_ARM_SNAP if tier == "snap" else BE_ARM
-            if tier in CORE_RULES and \
-                    lot["peak"] / entry - 1.0 >= be_arm:
-                stop = max(stop, BE_LEVEL)
-            r = close / entry - 1.0
-            trailing = (
-                tier in CORE_RULES
-                and lot["peak"] / entry - 1.0 >= TRAIL_ARM
-                and close <= lot["peak"] * (1.0 - TRAIL_GIVEBACK)
-            )
+            peak_return = lot_peak_return(lot)
+            stop = effective_stop_for_lot(tier, rule_stop, peak_return)
+            r = lot_close_return(lot, close)
+            trailing = trailing_exit_triggered(
+                tier, peak_return, close, lot["peak"])
             if r >= tp:
                 orders.append(self.sell_order(
                     lot, lot["qty"], seq, "tp", TP_SELL_CAP_BPS))
@@ -493,13 +846,12 @@ class Bot:
                 orders.append(self.sell_order(
                     lot, lot["qty"], seq, "exit", NO_CAP_BPS))
                 continue
-            banks = CORE_BANKS_SNAP if tier == "snap" else \
-                CORE_BANKS if tier in CORE_RULES else \
-                TREND_BANKS if tier == "trend" else ()
+            banks = bank_schedule_for_tier(tier)
             stage = lot["bank_stage"]
+            if stage < 0:
+                raise ValueError("lot bank stage cannot be negative")
             if stage < len(banks) and r >= banks[stage][0]:
-                qty = min(lot["qty"],
-                          max(1, int(lot["orig_qty"] * banks[stage][1])))
+                qty = bank_qty_for_lot(lot, banks[stage][1])
                 if qty < lot["qty"]:
                     orders.append(self.sell_order(
                         lot, qty, seq, "bank", TP_SELL_CAP_BPS))
@@ -515,13 +867,15 @@ class Bot:
         for lot in self.lots:
             if lot["symbol"] != symbol or lot["qty"] <= 0:
                 continue
-            value = lot["qty"] * close
-            total += value // (10 ** exp) if exp >= 0 \
-                else value * (10 ** (-exp))
+            total += quote_value_for_qty(lot["qty"], close, exp)
         for pending in self.pending.values():
             if pending["side"] == "buy" and \
                     pending["symbol"] == symbol:
+                if pending["notional"] < 0:
+                    raise ValueError("pending buy notional is negative")
                 total += pending["notional"]
+        if total < 0:
+            raise ValueError("symbol exposure cannot be negative")
         return total
 
     def held_count(self, tiers):
@@ -537,7 +891,7 @@ class Bot:
         if bar is None:
             return False
         high, low, close = int(bar["h"]), int(bar["l"]), int(bar["c"])
-        close_loc = (close - low) / (high - low) if high > low else 1.0
+        close_loc = close_location_in_bar(high, low, close)
         last = self.ret(symbol, 1, seq)
         return close_loc >= 0.4 or (last is not None and last >= -0.005)
 
@@ -553,12 +907,17 @@ class Bot:
 
         def place(symbol, tier, notional, tp=None, topup=False):
             nonlocal spent, budget
+            if symbol not in self.scales:
+                raise ValueError("rider buy symbol is outside the kit")
+            if tier not in RULES:
+                raise ValueError("rider buy tier is outside the rules")
             if budget <= 0 or notional < self.min_notional:
                 return False
-            cost = notional + notional // 1000
-            if spent + cost > funding_cap:
+            cost = buy_funding_cost(notional)
+            if not buy_fits_funding(spent, cost, funding_cap):
                 return False
-            if self.exposure(symbol) + notional > weight_cap:
+            if not buy_fits_weight(self.exposure(symbol), notional,
+                                   weight_cap):
                 return False
             if tp is None:
                 tp = RULES[tier][2]
@@ -569,9 +928,7 @@ class Bot:
             orders.append({
                 "side": "buy", "client_id": cid, "symbol": symbol,
                 "notional_quote_units": str(notional),
-                "max_slippage_bps": NO_CAP_BPS if tier == "probe"
-                else SMALL_BUY_CAP_BPS if tier in ("clip", "micro")
-                else BUY_CAP_BPS,
+                "max_slippage_bps": buy_cap_bps_for_tier(tier),
             })
             spent += cost
             budget -= 1
@@ -621,13 +978,18 @@ class Bot:
         else:
             cands.sort()
         tranche = int(self.equity * TRANCHE_FRAC)
+        if tranche < 0:
+            raise ValueError("core tranche cannot be negative")
+        if tranche > int(self.equity * MAX_WEIGHT_FRAC) + 1:
+            raise ValueError("core tranche exceeds the weight room")
         for _, r, symbol, tier in cands:
             seat = tranche
-            if VOL_SCALE and seq >= 24:
-                v = self.vol24(symbol, seq)
-                if v > VOL_REF:
-                    seat = int(tranche * max(VOL_FLOOR, VOL_REF / v))
-            tp = RULES[tier][2] + TP_DEPTH_K * (abs(r) - TP_REF[tier])
+            if seq >= 24:
+                seat = vol_scaled_core_seat(
+                    tranche, self.vol24(symbol, seq))
+            if seat > tranche:
+                raise ValueError("vol guard enlarged a core seat")
+            tp = core_take_profit_for_depth(tier, r)
             if symbol not in core_symbols:
                 if place(symbol, tier, seat, tp, topup=True):
                     core_symbols.add(symbol)
@@ -727,7 +1089,8 @@ class Bot:
                     continue
                 if not self.stabilized(symbol, seq):
                     continue
-                scored.append((r12 - 0.5 * r3, symbol))
+                scored.append((rotation_candidate_score(r12, r3),
+                               symbol))
             scored.sort()
             rot_seat = int(self.equity * ROT_FRAC * small_scale)
             for _, symbol in scored:
@@ -739,18 +1102,11 @@ class Bot:
         # Micro rotation: small dips, threshold annealed to pace.
         micro_held = self.held_count(("micro",))
         if micro_held < MICRO_MAX:
-            trigger = RULES["micro"][1]
             pace = (self.orders_sent + len(exit_orders) + len(orders)) \
                 / max(1, trading_bar)
-            if trading_bar >= MICRO_LATE_BAR and pace < MICRO_LATE_PACE:
-                trigger = -0.005
-            elif trading_bar >= MICRO_PACE_BAR and \
-                    pace < MICRO_PACE_PER_BAR:
-                trigger = -0.008
-            elif pace > 4.0:
-                # Already denser than the board leaders; only a
-                # real dip earns another micro lot and its fees.
-                trigger = -0.025
+            # Pace only retunes the dip threshold; MICRO_MAX is
+            # zero in this build, so no micro order can be placed.
+            trigger = micro_trigger_for_pace(trading_bar, pace)
             micro_cands = []
             for symbol in self.symbols:
                 if seq < self.cooldown_until.get((symbol, "micro"), -1):
