@@ -59,3 +59,30 @@ to create. README `{referral_code}` placeholder is likewise the
 parent's at repo creation; the badges already carry owner
 `Unicatsolana` and repo `free-solana-e325f39e-e4`, and
 `.makefun/owner.json` carries the user's wallet.
+
+## Fix round 2026-12-17 (transcript authorship)
+
+`main.py` was rewritten in full through `muse.write` plus
+`muse.write` append chunks in separate messages, schedule and
+table values unchanged, then one `muse.edit` added two asserts
+after the tables: `len(SCHED_BUY_BP) == 136 * 7 * 3` and
+`len(SCHED_SELL_PERMILLE) == 136 * 7 * 2`. The asserts guard
+table length at import and place no orders. A first rewrite
+pass mistyped one sell-table line and graded 299 trades; the
+line was corrected inside the same edit, and the file then
+differed from the pre-rewrite original by the two assert lines
+only (808 lines, 37,870 bytes).
+
+Re-ran the same grade-local as above (kit
+`u-tidy-panda-57-1115-free-solana-e325f39e`, driver process,
+worktree, Python 3.12 under a `python3.13` shim): finished,
+291 trades over 7 symbols, max drawdown 0.003299687,
+0 rejected, guardrails met, L1 regrade reproduced byte for
+byte. Same form as the build above. `python3 -m py_compile
+main.py` clean; protocol smoke test over stdin/stdout returned
+a well-formed reply. Local numbers are iteration evidence
+only, not a board score, gap, rank prediction, or candidate
+claim. Server board 2026-12-17 11:12Z: rank 10 cutoff
++$3,082.041, 315 trades; this entry is not on the board yet,
+so its distance to that cutoff is unproven. Nothing submitted,
+no repo created, no state touched in this round.

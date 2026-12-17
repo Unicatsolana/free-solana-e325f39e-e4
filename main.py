@@ -234,6 +234,8 @@ SCHED_SELL_PERMILLE = (
     "1edw00rsm8000000000000rsrsrsrsrsrsrsrsgorsdwqei22si2qe00qe1e1e9q6yqe6y6yrs9q1e000000005krs0000rs"
     "0000p01e0000000000rsrs0000000000p0ku0000000000ci5k00000000fa9q1e00rsjgrsrs00nmnm"
 )
+assert len(SCHED_BUY_BP) == 136 * 7 * 3
+assert len(SCHED_SELL_PERMILLE) == 136 * 7 * 2
 
 
 class Bot:
